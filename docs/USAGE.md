@@ -253,13 +253,14 @@ Execution is OpenAI chat completions in and out.
 - **Trae CN** chats over the Trae CN 3.4.44+ encrypted channel
   `POST https://api5-normal.mchost.guru/api/agent/v5/generate` (falling back to
   v3 `llm_utils_chat` only if the host answers HTTP `404`). Conversations are
-  fitted to v5's input budget, client tools are advertised via `ToolSearch` /
-  `DeferExecuteTool` MCP continuation rounds, and inline images on multimodal
-  models are uploaded through `get_resource_upload_url` /
-  `commit_resource_upload_result`. New Trae CN sign-ins register a 15-digit
-  device id and 64-hex machine id; existing 16-digit / 32-hex credentials
-  automatically retry with a deterministically derived 15/64 chat device if Trae
-  CN rejects them with `4011`.
+  fitted to v5's input budget, tool-bearing requests prefer `solo_agent` (with
+  the model's listed function as fallback on `5900000`) so client tools are
+  exposed via `ToolSearch` / `DeferExecuteTool` MCP continuation rounds, and
+  inline images on multimodal models are uploaded through
+  `get_resource_upload_url` / `commit_resource_upload_result`. New Trae CN
+  sign-ins register a 15-digit device id and 64-hex machine id; existing
+  16-digit / 32-hex credentials automatically retry with a deterministically
+  derived 15/64 chat device if Trae CN rejects them with `4011`.
 - **Trae** (international) sends Trae's v3 `llm_utils_chat` request: the
   conversation as `{role, content:[...]}` messages, the function that lists the
   model, `config_name` / `model`, the optional `model_name`, a stable
@@ -272,8 +273,10 @@ Trae answers in its own SSE events (`output`, `token_usage`, `done`, `error` on
 v3; `output_text_delta`, `reasoning_delta`, `tool_call_delta`, `token_usage`,
 `request_completion`, `error` on v5). The plugin turns them into OpenAI chunks or
 one completion, including reasoning content, native and MCP-relayed tool calls,
-tool calls written as `<tool_call>` JSON or GLM's `arg_key`/`arg_value` template,
-and usage with `cached_tokens` from Trae's prompt-cache counts.
+text-written tool calls (DeepSeek DSML, Anthropic/Qwen XML, ByteDance Seed
+`<seed:tool_call>`, Kimi XTML / K2, `<tool_call>`/`<toolcall>` JSON, and GLM
+`arg_key`/`arg_value` templates) validated against declared tools, and usage
+with `cached_tokens` from Trae's prompt-cache counts.
 
 If Trae answers `400` with code `4001`, `4023` or `1005` (or `5900000` on Trae CN
 v5), the model is tried through another chat function once per function, and the

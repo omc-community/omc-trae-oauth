@@ -399,16 +399,18 @@ func finishOf(d map[string]any) string {
 
 // traeEvents reads Trae's SSE frames and yields normalized events.
 type traeEvents struct {
-	site   siteSpec
-	dec    sseDecoder
-	split  *textSplitter
-	calls  *nativeCalls
-	tools  []chatTool
-	finish string
-	usage  *openAIUsage
-	said   bool
-	done   bool
-	closed bool
+	site       siteSpec
+	dec        sseDecoder
+	split      *textSplitter
+	calls      *nativeCalls
+	tools      []chatTool
+	finish     string
+	usage      *openAIUsage
+	said       bool
+	called     bool
+	undeclared []string
+	done       bool
+	closed     bool
 }
 
 func newTraeEvents(spec siteSpec, tools []chatTool) *traeEvents {
@@ -436,17 +438,26 @@ func (t *traeEvents) flush() []traeEvent {
 	}
 	found := t.split.flush()
 	out = append(out, t.pieces(found)...)
+	if t.closed {
+		return out
+	}
 	if t.split.broken {
 		t.closed = true
 		return append(out, traeEvent{Err: &traeFailure{Status: 502, Message: t.split.brokenText}})
 	}
-	for _, c := range t.calls.take(t.tools) {
+	native := t.calls.take(t.tools)
+	if !t.called && len(native) == 0 && len(t.undeclared) > 0 {
+		t.closed = true
+		return append(out, traeEvent{Err: &traeFailure{Status: 502, Message: t.site.Realm + " called a tool this client did not declare: " + strings.Join(t.undeclared, ", ")}})
+	}
+	for _, c := range native {
+		call := c
 		t.said = true
-		out = append(out, traeEvent{Call: &c})
+		out = append(out, traeEvent{Call: &call})
 	}
 	t.closed = true
 	stop := "stop"
-	if t.split.called || len(t.calls.calls) > 0 {
+	if t.called || len(native) > 0 {
 		stop = "tool_calls"
 	} else if t.finish == "length" || t.finish == "content_filter" {
 		stop = t.finish
@@ -465,8 +476,15 @@ func (t *traeEvents) pieces(found splitResult) []traeEvent {
 		out = append(out, traeEvent{Text: found.Text})
 	}
 	for _, c := range found.Calls {
-		t.said = true
-		out = append(out, traeEvent{Call: &c})
+		if resolved := resolveV5Declared(t.tools, c.Name, false); resolved != nil {
+			call := c
+			call.Name = resolved.Function.Name
+			t.said = true
+			t.called = true
+			out = append(out, traeEvent{Call: &call})
+		} else {
+			t.undeclared = append(t.undeclared, c.Name)
+		}
 	}
 	if found.Err != "" {
 		t.closed = true
@@ -717,28 +735,14 @@ func (n *nativeCalls) take(tools []chatTool) []traeCall {
 }
 
 // toolNamed maps a call's name to the request's tool when they differ only by
-// case or punctuation; any other name goes on as written.
+// case, punctuation, or Trae's MCP client prefix; any other name goes on as written.
 func toolNamed(name string, tools []chatTool) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
 	}
-	norm := func(s string) string {
-		var b strings.Builder
-		for _, r := range strings.ToLower(s) {
-			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
-				b.WriteRune(r)
-			}
-		}
-		return b.String()
-	}
-	for _, t := range tools {
-		if t.Function.Name == name {
-			return name
-		}
-		if norm(t.Function.Name) == norm(name) {
-			return t.Function.Name
-		}
+	if resolved := resolveV5Declared(tools, name, false); resolved != nil {
+		return resolved.Function.Name
 	}
 	return name
 }

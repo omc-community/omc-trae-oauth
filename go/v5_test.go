@@ -321,6 +321,32 @@ func TestV5MergeArgsAndStrictToolResolution(t *testing.T) {
 	if got := resolveV5Declared(tools, "Bash", true); got == nil || got.Function.Name != "kill_bash" {
 		t.Fatalf("loose resolution = %#v, want kill_bash", got)
 	}
+	// MCP client prefixes normalize to declared tool name.
+	weatherTools := []chatTool{{Function: chatFunction{Name: "get_weather"}}}
+	for _, raw := range []string{"mcp__client__get_weather", "client__get_weather", "client:get_weather", "client/get_weather", "GetWeather"} {
+		if got := resolveV5Declared(weatherTools, raw, false); got == nil || got.Function.Name != "get_weather" {
+			t.Fatalf("resolve(%q) = %#v, want get_weather", raw, got)
+		}
+	}
+
+	// Array delta merging: incremental append, cumulative snapshot, and element string prefix.
+	arrInc := mergeV5Args([]string{
+		`{"tool_names":["read"]}`,
+		`{"tool_names":["write"]}`,
+	})
+	namesInc, _ := arrInc["tool_names"].([]any)
+	if len(namesInc) != 2 || namesInc[0] != "read" || namesInc[1] != "write" {
+		t.Fatalf("incremental array merge = %#v", arrInc)
+	}
+	arrCum := mergeV5Args([]string{
+		`{"params":{"paths":["/etc/"]}}`,
+		`{"params":{"paths":["/etc/hosts"]}}`,
+		`{"params":{"paths":["/etc/hosts","/etc/hostname"]}}`,
+	})
+	pathsCum, _ := arrCum["params"].(map[string]any)["paths"].([]any)
+	if len(pathsCum) != 2 || pathsCum[0] != "/etc/hosts" || pathsCum[1] != "/etc/hostname" {
+		t.Fatalf("cumulative array merge = %#v", arrCum)
+	}
 }
 
 func TestExecuteV5BufferedTextReasoningToolSearchAndDeferExecute(t *testing.T) {
@@ -688,6 +714,432 @@ func TestExecuteStreamV5ToolSearchContinuationAnd404Fallback(t *testing.T) {
 		}
 		if rawCalls != 1 || !strings.Contains(string(all), `"content":"from-v3"`) {
 			t.Fatalf("rawCalls=%d frames=%s", rawCalls, all)
+		}
+	})
+}
+
+func TestV5FunctionsPrefersSoloAgentWhenToolsDeclared(t *testing.T) {
+	resetV5Caches()
+	t.Cleanup(resetV5Caches)
+
+	basePlan := requestPlan{
+		Model: traeModel{ID: "glm-5.2", Function: "chat_v3"},
+		Chat:  chatRequest{Messages: []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}}},
+	}
+	if fns := basePlan.v5Functions(); len(fns) < 2 || fns[0] != "chat_v3" || fns[1] != "solo_agent" {
+		t.Fatalf("no-tools v5Functions = %v, want [chat_v3 solo_agent ...]", fns)
+	}
+
+	nonePlan := basePlan
+	nonePlan.Chat.Tools = []chatTool{{Function: chatFunction{Name: "get_weather"}}}
+	nonePlan.Chat.ToolChoice = json.RawMessage(`"none"`)
+	if fns := nonePlan.v5Functions(); len(fns) < 2 || fns[0] != "chat_v3" {
+		t.Fatalf("tool_choice=none v5Functions = %v, want chat_v3 first", fns)
+	}
+
+	toolPlan := basePlan
+	toolPlan.Chat.Tools = []chatTool{{Function: chatFunction{Name: "get_weather"}}}
+	if fns := toolPlan.v5Functions(); len(fns) < 2 || fns[0] != "solo_agent" || fns[1] != "chat_v3" {
+		t.Fatalf("with-tools v5Functions = %v, want [solo_agent chat_v3 ...]", fns)
+	}
+
+	// Execute with tools: tries solo_agent first, falls back to chat_v3 on 5900000.
+	c := testCNCredential15("v5-solo-first")
+	var tried []string
+	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.HasSuffix(req.URL, "/api/ide/v1/batch_get_detail_param") {
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(testListing)}, nil
+		}
+		plain, err := unsealV5(string(req.Body), req.Headers.Get("X-Request-Pin"), req.Headers.Get("X-Requested-At"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		_ = json.Unmarshal(plain, &doc)
+		fn := doc["run_context"].(map[string]any)["agent"].(map[string]any)["function"].(string)
+		tried = append(tried, fn)
+		if len(tried) == 1 {
+			return pluginapi.HTTPResponse{StatusCode: 500, Body: []byte(`{"code":5900000,"message":"V5 request failed"}`)}, nil
+		}
+		sse := "event: output_text_delta\ndata: {\"delta\":\"ok\"}\n\nevent: request_completion\ndata: {\"status\":\"completed\"}\n\n"
+		return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: []byte(sse)}, nil
+	}}
+	if _, err := execute(pluginapi.ExecutorRequest{
+		AuthID: "a-solo", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+		Payload: []byte(`{"model":"glm-5.2","tools":[{"type":"function","function":{"name":"get_weather","description":"weather"}}],"messages":[{"role":"user","content":"weather"}]}`),
+	}, sender); err != nil {
+		t.Fatal(err)
+	}
+	if len(tried) != 2 || tried[0] != "solo_agent" || tried[1] != "chat_v3" {
+		t.Fatalf("tried functions = %v, want [solo_agent chat_v3]", tried)
+	}
+}
+
+func TestExecuteV5TextToolCallsDSMLXMLAndUndeclared(t *testing.T) {
+	resetV5Caches()
+	t.Cleanup(resetV5Caches)
+
+	dsmlRead := "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"Read\">\n<｜｜DSML｜｜ parameter name=\"file_path\" string=\"true\">/etc/hostname</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
+	xmlMulti := "我来搜索代码库中的 TODO 注释。\n\n<tool_calls>\n<tool_calls>\n<invoke name=\"LS\">\n<parameter name=\"path\">.</parameter>\n</invoke>\n<invoke name=\"Grep\">\n<parameter name=\"pattern\">TODO|FIXME</parameter>\n<parameter name=\"-n\">true</parameter>\n</invoke>\n</tool_calls>"
+	seedRead := `<seed:tool_call><function name="Read"><parameter name="file_path">/etc/hostname</parameter></function></seed:tool_call>`
+
+	buildSSE := func(chunks ...string) []byte {
+		var b strings.Builder
+		for _, ch := range chunks {
+			raw, _ := json.Marshal(map[string]any{"delta": ch})
+			b.WriteString("event: output_text_delta\ndata: ")
+			b.Write(raw)
+			b.WriteString("\n\n")
+		}
+		b.WriteString("event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n")
+		return []byte(b.String())
+	}
+
+	t.Run("DSML converted to structured tool_calls when declared", func(t *testing.T) {
+		c := testCNCredential15("v5-dsml-ok")
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/api/ide/v1/batch_get_detail_param") {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(testListing)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: buildSSE(splitIntoChunks(dsmlRead, 7)...)}, nil
+		}}
+		resp, err := execute(pluginapi.ExecutorRequest{
+			AuthID: "a-dsml", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","tools":[{"type":"function","function":{"name":"Read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}}}}}],"messages":[{"role":"user","content":"read hostname"}]}`),
+		}, sender)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out completionResponse
+		if err := json.Unmarshal(resp.Payload, &out); err != nil {
+			t.Fatal(err)
+		}
+		ch := out.Choices[0]
+		if ch.Finish != "tool_calls" || ch.Message.Content != "" || len(ch.Message.ToolCalls) != 1 {
+			t.Fatalf("choice = %#v", ch)
+		}
+		if ch.Message.ToolCalls[0].Function.Name != "Read" || ch.Message.ToolCalls[0].Function.Arguments != `{"file_path":"/etc/hostname"}` {
+			t.Fatalf("tool_call = %#v", ch.Message.ToolCalls[0])
+		}
+	})
+
+	t.Run("DeepSeek-V4-Pro duplicate tool_calls XML converted when declared", func(t *testing.T) {
+		c := testCNCredential15("v5-xml-ok")
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/api/ide/v1/batch_get_detail_param") {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(testListing)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: buildSSE(xmlMulti)}, nil
+		}}
+		resp, err := execute(pluginapi.ExecutorRequest{
+			AuthID: "a-xml", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","tools":[{"type":"function","function":{"name":"LS"}},{"type":"function","function":{"name":"Grep"}}],"messages":[{"role":"user","content":"find TODO"}]}`),
+		}, sender)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out completionResponse
+		if err := json.Unmarshal(resp.Payload, &out); err != nil {
+			t.Fatal(err)
+		}
+		ch := out.Choices[0]
+		if ch.Finish != "tool_calls" || len(ch.Message.ToolCalls) != 2 || strings.Contains(ch.Message.Content, "<tool_calls>") {
+			t.Fatalf("choice = %#v", ch)
+		}
+		if ch.Message.ToolCalls[0].Function.Name != "LS" || ch.Message.ToolCalls[1].Function.Name != "Grep" {
+			t.Fatalf("tool_calls = %#v", ch.Message.ToolCalls)
+		}
+	})
+
+	t.Run("Seed XML converted when declared", func(t *testing.T) {
+		c := testCNCredential15("v5-seed-ok")
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/api/ide/v1/batch_get_detail_param") {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(testListing)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: buildSSE(seedRead)}, nil
+		}}
+		resp, err := execute(pluginapi.ExecutorRequest{
+			AuthID: "a-seed", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","tools":[{"type":"function","function":{"name":"Read"}}],"messages":[{"role":"user","content":"read"}]}`),
+		}, sender)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out completionResponse
+		if err := json.Unmarshal(resp.Payload, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Choices[0].Finish != "tool_calls" || len(out.Choices[0].Message.ToolCalls) != 1 || out.Choices[0].Message.ToolCalls[0].Function.Name != "Read" {
+			t.Fatalf("choice = %#v", out.Choices[0])
+		}
+	})
+
+	t.Run("undeclared DSML call with no tools returns 502 instead of 200 markup", func(t *testing.T) {
+		c := testCNCredential15("v5-dsml-undeclared")
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/api/ide/v1/batch_get_detail_param") {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(testListing)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: buildSSE(dsmlRead)}, nil
+		}}
+		_, err := execute(pluginapi.ExecutorRequest{
+			AuthID: "a-undec", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"read /etc/hostname"}]}`),
+		}, sender)
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) || perr.HTTPStatus != 502 || !strings.Contains(perr.Message, "did not declare: Read") {
+			t.Fatalf("err = %#v, want 502 undeclared Read", err)
+		}
+	})
+
+	t.Run("undeclared DeferExecuteTool target returns 502", func(t *testing.T) {
+		c := testCNCredential15("v5-defer-undeclared")
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/api/ide/v1/batch_get_detail_param") {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(testListing)}, nil
+			}
+			sse := "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"Read\\\",\\\"params\\\":{\\\"file_path\\\":\\\"/etc/hostname\\\"}}\"}\n\nevent: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n"
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: []byte(sse)}, nil
+		}}
+		_, err := execute(pluginapi.ExecutorRequest{
+			AuthID: "a-du", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","tools":[{"type":"function","function":{"name":"get_weather"}}],"messages":[{"role":"user","content":"weather"}]}`),
+		}, sender)
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) || perr.HTTPStatus != 502 || !strings.Contains(perr.Message, "did not declare: Read") {
+			t.Fatalf("err = %#v, want 502 undeclared Read", err)
+		}
+	})
+
+	t.Run("text-written DSML ToolSearch triggers continuation and DeferExecuteTool unwraps", func(t *testing.T) {
+		c := testCNCredential15("v5-dsml-toolsearch")
+		roundNum := 0
+		var contBody map[string]any
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, "/api/ide/v1/batch_get_detail_param") {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(testListing)}, nil
+			}
+			plain, err := unsealV5(string(req.Body), req.Headers.Get("X-Request-Pin"), req.Headers.Get("X-Requested-At"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			roundNum++
+			if roundNum == 1 {
+				dsmlSearch := "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"ToolSearch\">\n<｜｜DSML｜｜ parameter name=\"tool_names\" string=\"false\">[\"get_weather\"]</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
+				rawDelta, _ := json.Marshal(map[string]any{"delta": dsmlSearch})
+				sse := "event: context_config\ndata: {\"context_id\":\"ctx-dsml-1\"}\n\nevent: output_text_delta\ndata: " + string(rawDelta) + "\n\nevent: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"
+				return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: []byte(sse)}, nil
+			}
+			_ = json.Unmarshal(plain, &contBody)
+			dsmlExec := "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">\n<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">get_weather</｜｜DSML｜｜ parameter>\n<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"city\":\"北京\"}</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
+			return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: buildSSE(dsmlExec)}, nil
+		}}
+		resp, err := execute(pluginapi.ExecutorRequest{
+			AuthID: "a-dsml-ts", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","tools":[{"type":"function","function":{"name":"get_weather","description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"messages":[{"role":"user","content":"beijing weather"}]}`),
+		}, sender)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if roundNum != 2 || contBody["context_id"] != "ctx-dsml-1" {
+			t.Fatalf("roundNum=%d contBody=%#v", roundNum, contBody)
+		}
+		var out completionResponse
+		if err := json.Unmarshal(resp.Payload, &out); err != nil {
+			t.Fatal(err)
+		}
+		ch := out.Choices[0]
+		if ch.Finish != "tool_calls" || len(ch.Message.ToolCalls) != 1 || ch.Message.ToolCalls[0].Function.Name != "get_weather" || ch.Message.ToolCalls[0].Function.Arguments != `{"city":"北京"}` {
+			t.Fatalf("choice = %#v", ch)
+		}
+	})
+
+	t.Run("streaming chunked undeclared DSML fails before HTTP 200 headers", func(t *testing.T) {
+		c := testCNCredential15("v5-stream-dsml-undec")
+		sender := &fakeSender{reply: jsonReply(testListing)}
+
+		oldRaw, oldRead, oldEmit, oldClose := openRawStream, readStreamChunk, emitStreamFrame, closeStreamHook
+		t.Cleanup(func() {
+			openRawStream, readStreamChunk, emitStreamFrame, closeStreamHook = oldRaw, oldRead, oldEmit, oldClose
+		})
+
+		pieces := splitIntoChunks(dsmlRead, 4) // >40 tiny chunks
+		queue := make([]hostReadResponse, 0, len(pieces)+1)
+		for _, p := range pieces {
+			raw, _ := json.Marshal(map[string]any{"delta": p})
+			queue = append(queue, hostReadResponse{Payload: []byte("event: output_text_delta\ndata: " + string(raw) + "\n\n")})
+		}
+		queue = append(queue, hostReadResponse{Payload: []byte("event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"), Done: true})
+
+		openRawStream = func(req pluginapi.HTTPRequest, _ string) (hostStreamResponse, error) {
+			return hostStreamResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, StreamID: "up-dsml"}, nil
+		}
+		readStreamChunk = func(string) (hostReadResponse, error) {
+			if len(queue) == 0 {
+				return hostReadResponse{Done: true}, nil
+			}
+			r := queue[0]
+			queue = queue[1:]
+			return r, nil
+		}
+		emitted := false
+		emitStreamFrame = func(_ string, _ []byte) error {
+			emitted = true
+			return nil
+		}
+		closeStreamHook = func(_ string, _ string) {}
+
+		_, err := executeStream(pluginapi.ExecutorRequest{
+			AuthID: "a-sv5-dsml", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"read /etc/hostname"}]}`),
+		}, "cb", "down", sender)
+		var perr *pluginabi.Error
+		if !errors.As(err, &perr) || perr.HTTPStatus != 502 || !strings.Contains(perr.Message, "did not declare: Read") {
+			t.Fatalf("err = %#v, want pre-header 502 undeclared Read", err)
+		}
+		if emitted {
+			t.Fatal("stream emitted content before rejecting undeclared DSML")
+		}
+	})
+
+	t.Run("streaming chunked declared DSML emits OpenAI tool_calls frames", func(t *testing.T) {
+		c := testCNCredential15("v5-stream-dsml-ok")
+		sender := &fakeSender{reply: jsonReply(testListing)}
+
+		oldRaw, oldRead, oldEmit, oldClose := openRawStream, readStreamChunk, emitStreamFrame, closeStreamHook
+		t.Cleanup(func() {
+			openRawStream, readStreamChunk, emitStreamFrame, closeStreamHook = oldRaw, oldRead, oldEmit, oldClose
+		})
+
+		pieces := splitIntoChunks(dsmlRead, 6)
+		queue := make([]hostReadResponse, 0, len(pieces)+1)
+		for _, p := range pieces {
+			raw, _ := json.Marshal(map[string]any{"delta": p})
+			queue = append(queue, hostReadResponse{Payload: []byte("event: output_text_delta\ndata: " + string(raw) + "\n\n")})
+		}
+		queue = append(queue, hostReadResponse{Payload: []byte("event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"), Done: true})
+
+		openRawStream = func(req pluginapi.HTTPRequest, _ string) (hostStreamResponse, error) {
+			return hostStreamResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, StreamID: "up-dsml-ok"}, nil
+		}
+		readStreamChunk = func(string) (hostReadResponse, error) {
+			if len(queue) == 0 {
+				return hostReadResponse{Done: true}, nil
+			}
+			r := queue[0]
+			queue = queue[1:]
+			return r, nil
+		}
+		frames := make(chan []byte, 32)
+		emitStreamFrame = func(_ string, payload []byte) error {
+			frames <- payload
+			return nil
+		}
+		closed := make(chan string, 1)
+		closeStreamHook = func(_ string, msg string) {
+			closed <- msg
+		}
+
+		if _, err := executeStream(pluginapi.ExecutorRequest{
+			AuthID: "a-sv5-dsml-ok", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","stream":true,"tools":[{"type":"function","function":{"name":"Read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}}}}}],"messages":[{"role":"user","content":"read /etc/hostname"}]}`),
+		}, "cb", "down", sender); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case msg := <-closed:
+			if msg != "" {
+				t.Fatalf("close msg = %q", msg)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stream close")
+		}
+		close(frames)
+		var all []byte
+		for f := range frames {
+			all = append(all, f...)
+		}
+		got := string(all)
+		if strings.Contains(got, "DSML") || !strings.Contains(got, `"name":"Read"`) || !strings.Contains(got, `\"file_path\":\"/etc/hostname\"`) || !strings.Contains(got, `"finish_reason":"tool_calls"`) || !strings.Contains(got, "data: [DONE]") {
+			t.Fatalf("stream frames = %s", got)
+		}
+	})
+
+	t.Run("streaming lead-in text then DSML ToolSearch continuation", func(t *testing.T) {
+		c := testCNCredential15("v5-stream-dsml-ts")
+		sender := &fakeSender{reply: jsonReply(testListing)}
+
+		oldRaw, oldRead, oldEmit, oldClose := openRawStream, readStreamChunk, emitStreamFrame, closeStreamHook
+		t.Cleanup(func() {
+			openRawStream, readStreamChunk, emitStreamFrame, closeStreamHook = oldRaw, oldRead, oldEmit, oldClose
+		})
+
+		dsmlSearch := "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"ToolSearch\"><｜｜DSML｜｜ parameter name=\"tool_names\" string=\"true\">[\"get_weather\"]</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
+		rawSearch, _ := json.Marshal(map[string]any{"delta": dsmlSearch})
+		dsmlExec := "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"DeferExecuteTool\"><｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">get_weather</｜｜DSML｜｜ parameter><｜｜DSML｜｜ parameter name=\"params\" string=\"true\">{\"city\":\"北京\"}</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
+		rawExec, _ := json.Marshal(map[string]any{"delta": dsmlExec})
+
+		var mu sync.Mutex
+		streamCalls := 0
+		streams := map[string][]hostReadResponse{
+			"up-1": {
+				{Payload: []byte("event: context_config\ndata: {\"context_id\":\"ctx-sts-1\"}\n\nevent: output_text_delta\ndata: {\"delta\":\"Checking weather.\"}\n\n")},
+				{Payload: []byte("event: output_text_delta\ndata: " + string(rawSearch) + "\n\nevent: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"), Done: true},
+			},
+			"up-2": {
+				{Payload: []byte("event: output_text_delta\ndata: " + string(rawExec) + "\n\nevent: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"), Done: true},
+			},
+		}
+		openRawStream = func(req pluginapi.HTTPRequest, _ string) (hostStreamResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			streamCalls++
+			return hostStreamResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, StreamID: fmt.Sprintf("up-%d", streamCalls)}, nil
+		}
+		readStreamChunk = func(id string) (hostReadResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			q := streams[id]
+			if len(q) == 0 {
+				return hostReadResponse{Done: true}, nil
+			}
+			r := q[0]
+			streams[id] = q[1:]
+			return r, nil
+		}
+		frames := make(chan []byte, 32)
+		emitStreamFrame = func(_ string, payload []byte) error {
+			frames <- payload
+			return nil
+		}
+		closed := make(chan string, 1)
+		closeStreamHook = func(_ string, msg string) {
+			closed <- msg
+		}
+
+		if _, err := executeStream(pluginapi.ExecutorRequest{
+			AuthID: "a-sv5-dsml-ts", Model: "glm-5.2", StorageJSON: credentialJSON(c),
+			Payload: []byte(`{"model":"glm-5.2","stream":true,"tools":[{"type":"function","function":{"name":"get_weather","description":"weather"}}],"messages":[{"role":"user","content":"beijing weather"}]}`),
+		}, "cb", "down", sender); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case msg := <-closed:
+			if msg != "" {
+				t.Fatalf("close msg = %q", msg)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stream close")
+		}
+		close(frames)
+		var all []byte
+		for f := range frames {
+			all = append(all, f...)
+		}
+		got := string(all)
+		if strings.Contains(got, "DSML") || !strings.Contains(got, `"content":"Checking weather."`) || !strings.Contains(got, `"name":"get_weather"`) || !strings.Contains(got, `"finish_reason":"tool_calls"`) || !strings.Contains(got, "data: [DONE]") {
+			t.Fatalf("stream frames = %s", got)
 		}
 	})
 }

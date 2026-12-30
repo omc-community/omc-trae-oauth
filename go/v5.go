@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1211,25 +1212,43 @@ func resolveV5Declared(tools []chatTool, raw string, loose bool) *chatTool {
 	if key == "" {
 		return nil
 	}
-	for i := range tools {
-		if tools[i].Function.Name == key {
-			return &tools[i]
+	matchExactOrNorm := func(k string) *chatTool {
+		if k == "" {
+			return nil
 		}
-	}
-	lower := strings.ToLower(key)
-	for i := range tools {
-		if strings.ToLower(tools[i].Function.Name) == lower {
-			return &tools[i]
-		}
-	}
-	norm := normToolName(key)
-	if norm != "" {
 		for i := range tools {
-			if normToolName(tools[i].Function.Name) == norm {
+			if tools[i].Function.Name == k {
 				return &tools[i]
 			}
 		}
+		lower := strings.ToLower(k)
+		for i := range tools {
+			if strings.ToLower(tools[i].Function.Name) == lower {
+				return &tools[i]
+			}
+		}
+		norm := normToolName(k)
+		if norm != "" {
+			for i := range tools {
+				if normToolName(tools[i].Function.Name) == norm {
+					return &tools[i]
+				}
+			}
+		}
+		return nil
 	}
+	if hit := matchExactOrNorm(key); hit != nil {
+		return hit
+	}
+	lowerKey := strings.ToLower(key)
+	for _, prefix := range []string{"mcp__client__", "client__", "client:", "client/", "client."} {
+		if strings.HasPrefix(lowerKey, prefix) {
+			if hit := matchExactOrNorm(strings.TrimSpace(key[len(prefix):])); hit != nil {
+				return hit
+			}
+		}
+	}
+	norm := normToolName(key)
 	if loose && len(norm) >= 2 {
 		var near []*chatTool
 		for i := range tools {
@@ -1283,8 +1302,9 @@ func v5ToolSearchText(names []string, tools []chatTool) string {
 	return fmt.Sprintf("Found %d tool(s). Use DeferExecuteTool to invoke them.\n\n%s", len(items), strings.Join(items, "\n\n"))
 }
 
-// mergeV5Value recursively merges nested objects and concatenates string
-// fragments at any depth (handling cumulative prefixes as well as deltas).
+// mergeV5Value recursively merges nested objects, concatenates string
+// fragments at any depth, and merges incremental or cumulative slices
+// (handling cumulative prefixes as well as deltas).
 func mergeV5Value(dst, src map[string]any) map[string]any {
 	for k, v := range src {
 		cur := dst[k]
@@ -1305,11 +1325,48 @@ func mergeV5Value(dst, src map[string]any) map[string]any {
 				curMap = map[string]any{}
 			}
 			dst[k] = mergeV5Value(curMap, val)
+		case []any:
+			if curSlice, ok := cur.([]any); ok && len(curSlice) > 0 {
+				dst[k] = mergeV5Slice(curSlice, val)
+			} else {
+				dst[k] = val
+			}
 		default:
 			dst[k] = v
 		}
 	}
 	return dst
+}
+
+func mergeV5Slice(cur, next []any) []any {
+	if len(next) == 0 {
+		return cur
+	}
+	if len(next) >= len(cur) {
+		prefixMatch := true
+		for i := 0; i < len(cur)-1; i++ {
+			if !reflect.DeepEqual(cur[i], next[i]) {
+				prefixMatch = false
+				break
+			}
+		}
+		if prefixMatch && v5ElemPrefix(cur[len(cur)-1], next[len(cur)-1]) {
+			return next
+		}
+	}
+	out := make([]any, 0, len(cur)+len(next))
+	out = append(out, cur...)
+	out = append(out, next...)
+	return out
+}
+
+func v5ElemPrefix(prev, next any) bool {
+	if reflect.DeepEqual(prev, next) {
+		return true
+	}
+	ps, ok1 := prev.(string)
+	ns, ok2 := next.(string)
+	return ok1 && ok2 && strings.HasPrefix(ns, ps)
 }
 
 // mergeV5Args joins tool_call_delta argument pieces whether split at arbitrary
@@ -1380,6 +1437,7 @@ type v5Round struct {
 	split        *textSplitter
 	calls        map[string]*v5CallAcc
 	callOrder    []string
+	textCalls    []traeCall
 	usage        *openAIUsage
 	finish       string
 	status       string
@@ -1482,7 +1540,7 @@ func (r *v5Round) handleFrame(frame sseFrame) []traeEvent {
 		}
 	case "output_text_delta":
 		if delta, ok := d["delta"].(string); ok && delta != "" {
-			return v5SplitPieces(r.split.feed(delta))
+			return r.consumeSplit(r.split.feed(delta))
 		}
 	case "tool_call_delta":
 		key := firstNonEmpty(rawString(d["tool_call_id"]), rawString(d["id"]), rawString(d["index"]))
@@ -1517,7 +1575,7 @@ func (r *v5Round) handleFrame(frame sseFrame) []traeEvent {
 	return nil
 }
 
-func v5SplitPieces(found splitResult) []traeEvent {
+func (r *v5Round) consumeSplit(found splitResult) []traeEvent {
 	var out []traeEvent
 	if found.Reasoning != "" {
 		out = append(out, traeEvent{Reasoning: found.Reasoning})
@@ -1525,9 +1583,8 @@ func v5SplitPieces(found splitResult) []traeEvent {
 	if found.Text != "" {
 		out = append(out, traeEvent{Text: found.Text})
 	}
-	for _, c := range found.Calls {
-		call := c
-		out = append(out, traeEvent{Call: &call})
+	if len(found.Calls) > 0 {
+		r.textCalls = append(r.textCalls, found.Calls...)
 	}
 	if found.Err != "" {
 		out = append(out, traeEvent{Err: &traeFailure{Status: 502, Message: found.Err}})
@@ -1554,15 +1611,27 @@ func (r *v5Round) complete(aggUsage *openAIUsage) v5RoundOutcome {
 	if r.errMsg != "" {
 		return v5RoundOutcome{Events: events, Failure: classifyV5Failure(r.req.Spec, r.errCode, r.errMsg, http.StatusBadGateway, nil)}
 	}
+	if r.split.broken {
+		return v5RoundOutcome{Events: events, Failure: &traeFailure{Status: 502, Message: r.split.brokenText}}
+	}
 	if r.finish == "" {
 		return v5RoundOutcome{Events: events, Failure: &traeFailure{Status: 502, Message: "Trae's v5 stream ended before its turn did"}}
 	}
 	totalUsage := mergeV5Usage(aggUsage, r.usage)
 
+	// Flush any buffered text or text-written tool calls before settling
+	// ToolSearch continuations, DeferExecuteTool unwrapping, or declared-tool checks.
+	flushed := r.split.flush()
+	events = append(events, r.consumeSplit(flushed)...)
+	if r.split.broken {
+		return v5RoundOutcome{Events: events, Failure: &traeFailure{Status: 502, Message: r.split.brokenText}}
+	}
+
 	type parsedCall struct {
-		id   string
-		name string
-		args map[string]any
+		id      string
+		name    string
+		args    map[string]any
+		rawArgs string
 	}
 	var parsed []parsedCall
 	for _, key := range r.callOrder {
@@ -1572,30 +1641,61 @@ func (r *v5Round) complete(aggUsage *openAIUsage) v5RoundOutcome {
 		}
 		parsed = append(parsed, parsedCall{id: c.id, name: c.name, args: mergeV5Args(c.pieces)})
 	}
-	isReal := func(name string) bool {
-		if name == "DeferExecuteTool" {
-			return true
+	for _, tc := range r.textCalls {
+		if strings.TrimSpace(tc.Name) == "" {
+			continue
 		}
-		if name == "ToolSearch" {
-			return false
+		argsMap := map[string]any{}
+		if strings.TrimSpace(tc.Args) != "" {
+			_ = json.Unmarshal([]byte(tc.Args), &argsMap)
 		}
-		for _, t := range r.req.Tools {
-			if strings.EqualFold(t.Function.Name, name) {
-				return true
-			}
-		}
-		return false
+		parsed = append(parsed, parsedCall{id: tc.ID, name: tc.Name, args: argsMap, rawArgs: tc.Args})
 	}
+
 	var realCalls, searches []parsedCall
+	var undeclared []string
 	for _, c := range parsed {
-		if isReal(c.name) {
-			realCalls = append(realCalls, c)
-		} else if c.name == "ToolSearch" {
-			searches = append(searches, c)
+		if strings.EqualFold(c.name, "ToolSearch") {
+			if len(r.req.Tools) > 0 {
+				searches = append(searches, c)
+			} else {
+				undeclared = append(undeclared, c.name)
+			}
+			continue
+		}
+		if strings.EqualFold(c.name, "DeferExecuteTool") {
+			argsObj := c.args
+			if argsObj == nil {
+				argsObj = map[string]any{}
+			}
+			tn := firstNonEmpty(rawString(argsObj["toolName"]), rawString(argsObj["tool_name"]), rawString(argsObj["name"]))
+			rawParams := firstAny(argsObj["params"], argsObj["arguments"], argsObj["input"], argsObj["args"])
+			paramsObj := map[string]any{}
+			switch p := rawParams.(type) {
+			case map[string]any:
+				paramsObj = p
+			case string:
+				if strings.TrimSpace(p) != "" {
+					if json.Unmarshal([]byte(p), &paramsObj) != nil || paramsObj == nil {
+						paramsObj = map[string]any{"input": p}
+					}
+				}
+			}
+			if resolved := resolveV5Declared(r.req.Tools, tn, false); resolved != nil {
+				realCalls = append(realCalls, parsedCall{id: c.id, name: resolved.Function.Name, args: paramsObj})
+			} else {
+				undeclared = append(undeclared, firstNonEmpty(tn, c.name))
+			}
+			continue
+		}
+		if resolved := resolveV5Declared(r.req.Tools, c.name, false); resolved != nil {
+			realCalls = append(realCalls, parsedCall{id: c.id, name: resolved.Function.Name, args: c.args, rawArgs: c.rawArgs})
+		} else {
+			undeclared = append(undeclared, c.name)
 		}
 	}
 
-	if r.finish == "tool_calls" && len(searches) > 0 && len(realCalls) == 0 {
+	if len(searches) > 0 && len(realCalls) == 0 {
 		if r.req.Context == "" {
 			return v5RoundOutcome{Events: events, Failure: &traeFailure{Status: 502, Message: "Trae's v5 stream gave no context_id for its continuation"}}
 		}
@@ -1603,11 +1703,24 @@ func (r *v5Round) complete(aggUsage *openAIUsage) v5RoundOutcome {
 		for _, sc := range searches {
 			var names []string
 			for _, field := range []string{"tool_names", "names"} {
-				if arr, ok := sc.args[field].([]any); ok {
-					for _, item := range arr {
+				switch v := sc.args[field].(type) {
+				case []any:
+					for _, item := range v {
 						if s := rawString(item); s != "" {
 							names = append(names, s)
 						}
+					}
+				case string:
+					trimmed := strings.TrimSpace(v)
+					var arr []any
+					if json.Unmarshal([]byte(trimmed), &arr) == nil {
+						for _, item := range arr {
+							if s := rawString(item); s != "" {
+								names = append(names, s)
+							}
+						}
+					} else if trimmed != "" {
+						names = append(names, trimmed)
 					}
 				}
 			}
@@ -1635,79 +1748,40 @@ func (r *v5Round) complete(aggUsage *openAIUsage) v5RoundOutcome {
 		return v5RoundOutcome{Events: events, NextHTTP: &nextHTTP, Usage: totalUsage}
 	}
 
-	if r.finish == "tool_calls" && len(parsed) > 0 && len(realCalls) == 0 {
-		names := make([]string, 0, len(parsed))
-		for _, c := range parsed {
-			names = append(names, c.name)
-		}
-		return v5RoundOutcome{
-			Events:  events,
-			Failure: &traeFailure{Status: 502, Message: "Trae CN v5 called a tool this client did not declare: " + strings.Join(names, ", ")},
-		}
-	}
-
-	// Flush any buffered text/text-calls before emitting structured tool calls or stop.
-	flushed := r.split.flush()
-	events = append(events, v5SplitPieces(flushed)...)
-	if r.split.broken {
-		return v5RoundOutcome{Events: events, Failure: &traeFailure{Status: 502, Message: r.split.brokenText}}
-	}
-
 	if len(realCalls) > 0 {
-		emitted := 0
 		for _, c := range realCalls {
-			name := c.name
-			argsObj := c.args
-			if argsObj == nil {
-				argsObj = map[string]any{}
-			}
-			if name == "DeferExecuteTool" {
-				tn := firstNonEmpty(rawString(argsObj["toolName"]), rawString(argsObj["tool_name"]), rawString(argsObj["name"]))
-				rawParams := firstAny(argsObj["params"], argsObj["arguments"], argsObj["input"], argsObj["args"])
-				paramsObj := map[string]any{}
-				switch p := rawParams.(type) {
-				case map[string]any:
-					paramsObj = p
-				case string:
-					if strings.TrimSpace(p) != "" {
-						if json.Unmarshal([]byte(p), &paramsObj) != nil || paramsObj == nil {
-							paramsObj = map[string]any{"input": p}
-						}
-					}
+			argsText := "{}"
+			if strings.TrimSpace(c.rawArgs) != "" && json.Valid([]byte(c.rawArgs)) {
+				argsText = c.rawArgs
+			} else {
+				argsObj := c.args
+				if argsObj == nil {
+					argsObj = map[string]any{}
 				}
-				if resolved := resolveV5Declared(r.req.Tools, tn, false); resolved != nil {
-					name = resolved.Function.Name
-				} else if tn != "" {
-					name = tn
+				if raw, err := json.Marshal(argsObj); err == nil {
+					argsText = string(raw)
 				}
-				argsObj = paramsObj
-			} else if resolved := resolveV5Declared(r.req.Tools, name, false); resolved != nil {
-				name = resolved.Function.Name
 			}
-			if name == "" || name == "DeferExecuteTool" {
-				continue
-			}
-			argsBytes, _ := json.Marshal(argsObj)
 			callID := c.id
 			if callID == "" {
 				callID = randomCallID()
 			}
-			call := traeCall{ID: callID, Name: name, Args: string(argsBytes)}
+			call := traeCall{ID: callID, Name: c.name, Args: argsText}
 			events = append(events, traeEvent{Call: &call})
-			emitted++
 		}
-		stop := "stop"
-		if emitted > 0 || r.split.called {
-			stop = "tool_calls"
+		events = append(events, traeEvent{Stop: "tool_calls", Usage: totalUsage})
+		return v5RoundOutcome{Events: events, Usage: totalUsage, Finished: true, FinishLabel: "tool_calls"}
+	}
+
+	if len(undeclared) > 0 {
+		return v5RoundOutcome{
+			Events:  events,
+			Failure: &traeFailure{Status: 502, Message: "Trae CN v5 called a tool this client did not declare: " + strings.Join(undeclared, ", ")},
 		}
-		events = append(events, traeEvent{Stop: stop, Usage: totalUsage})
-		return v5RoundOutcome{Events: events, Usage: totalUsage, Finished: true, FinishLabel: stop}
 	}
 
 	stop := r.finish
-	if r.split.called {
-		stop = "tool_calls"
-	} else if stop == "" {
+	if stop == "" {
 		stop = "stop"
 	}
 	events = append(events, traeEvent{Stop: stop, Usage: totalUsage})

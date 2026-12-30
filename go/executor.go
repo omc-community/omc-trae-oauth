@@ -93,8 +93,10 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 }
 
 // v5Functions orders functions for Trae CN's /api/agent/v5/generate:
-// the model's listed function first (v5 rejects models asked under an agent that
-// does not list them with 500 5900000), then solo_agent and the rest.
+// when the request offers client tools, solo_agent goes first so Trae CN
+// exposes MCP ToolSearch/DeferExecuteTool and returns structured tool_calls
+// rather than falling back to chat_v3's built-in IDE toolset; p.Model.Function
+// remains next as fallback if v5 rejects solo_agent with 500 5900000.
 func (p requestPlan) v5Functions() []string {
 	out := make([]string, 0, len(chatFunctions)+1)
 	seen := map[string]bool{}
@@ -105,6 +107,9 @@ func (p requestPlan) v5Functions() []string {
 		}
 		seen[fn] = true
 		out = append(out, fn)
+	}
+	if len(offeredTools(p.Chat)) > 0 {
+		add("solo_agent")
 	}
 	add(p.Model.Function)
 	add("solo_agent")
@@ -792,7 +797,13 @@ func executeStreamV5(plan requestPlan, callbackID, streamID string, sender httpS
 				round := newV5Round(v5Req)
 				var pending []traeEvent
 				sourceDone := false
-				for attempt := 0; attempt < 32 && len(pending) == 0 && !round.done; attempt++ {
+				for attempt, silent := 0, 0; attempt < 256 && len(pending) == 0 && !round.done; attempt++ {
+					if !round.split.holding() && len(round.textCalls) == 0 && len(round.callOrder) == 0 {
+						if silent >= 32 {
+							break
+						}
+						silent++
+					}
 					r, readErr := readStreamChunk(response.StreamID)
 					if readErr != nil {
 						if len(r.Payload) > 0 {
@@ -951,7 +962,13 @@ func executeStreamV3(plan requestPlan, callbackID, streamID string, release func
 			retryFn := false
 			retryDev := false
 			sourceDone := false
-			for attempt := 0; attempt < 16 && len(pending) == 0; attempt++ {
+			for attempt, silent := 0, 0; attempt < 256 && len(pending) == 0; attempt++ {
+				if !events.split.holding() {
+					if silent >= 16 {
+						break
+					}
+					silent++
+				}
 				r, err := readStreamChunk(response.StreamID)
 				if err != nil {
 					if len(r.Payload) > 0 {

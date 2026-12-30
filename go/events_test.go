@@ -335,3 +335,23 @@ func TestEventsClassifyCN4011ErrorFrameAsQuota(t *testing.T) {
 		t.Fatalf("decisionError = %#v", err)
 	}
 }
+
+func TestV3EventsDSMLAndUndeclaredTextCalls(t *testing.T) {
+	dsml := "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"Read\">\n<｜｜DSML｜｜ parameter name=\"file_path\" string=\"true\">/etc/hostname</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
+	raw, _ := json.Marshal(map[string]any{"response": dsml})
+	frame := "event: output\ndata: " + string(raw) + "\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+
+	// Declared tool: converted into structured tool_calls.
+	declared := newTraeEvents(mustSite(t, siteTrae), []chatTool{{Function: chatFunction{Name: "Read"}}})
+	text, _, calls, _, stop, failure := joined(collect(declared, frame))
+	if failure != nil || text != "" || stop != "tool_calls" || len(calls) != 1 || calls[0].Name != "Read" || calls[0].Args != `{"file_path":"/etc/hostname"}` {
+		t.Fatalf("declared = text:%q calls:%#v stop:%q fail:%#v", text, calls, stop, failure)
+	}
+
+	// Undeclared tool: returns 502 error instead of leaking DSML as 200 text.
+	undeclared := newTraeEvents(mustSite(t, siteTrae), nil)
+	text, _, calls, _, _, failure = joined(collect(undeclared, frame))
+	if failure == nil || failure.Status != 502 || !strings.Contains(failure.Message, "did not declare: Read") || text != "" || len(calls) != 0 {
+		t.Fatalf("undeclared = text:%q calls:%#v fail:%#v", text, calls, failure)
+	}
+}
