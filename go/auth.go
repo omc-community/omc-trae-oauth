@@ -39,6 +39,7 @@ func startLogin(req pluginapi.AuthLoginStartRequest, sender httpSender) (plugina
 	if req.Host.AuthDir == "" {
 		return out, errors.New("CPA auth directory unavailable")
 	}
+	cleanupLegacyFlowFiles(req.Host.AuthDir)
 	spec, err := loginSite(req.Provider, req.Metadata, getConfig().Site)
 	if err != nil {
 		return out, err
@@ -142,6 +143,7 @@ func loginSite(provider string, metadata map[string]any, configured string) (sit
 // account and binds its JWT to the device the page was opened with.
 func pollLogin(req pluginapi.AuthLoginPollRequest, sender httpSender) (pluginapi.AuthLoginPollResponse, error) {
 	pending := pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending}
+	cleanupLegacyFlowFiles(req.Host.AuthDir)
 	key, err := loadStateKey(req.Host.AuthDir)
 	if err != nil {
 		return pending, err
@@ -587,8 +589,81 @@ func lockFlow(key string) func() {
 	return mu.Unlock
 }
 
+// Sign-in sidecars live beside the state key in CPA's auth directory. They
+// must not use a .json suffix: CPA's token stores and auth-directory watcher
+// treat every *.json file in the auth directory (including dotfiles) as a
+// credential, turning a leftover typeless JSON sidecar into an "unknown"
+// credential entry.
+const (
+	flowFilePrefix           = ".trae-oauth-"
+	deviceFileSuffix         = ".device.state"
+	callbackFileSuffix       = ".callback.state"
+	legacyDeviceFileSuffix   = ".device.json"
+	legacyCallbackFileSuffix = ".callback.json"
+)
+
+var (
+	legacyFlowCleanupMu   sync.Mutex
+	cleanedLegacyFlowDirs = map[string]bool{}
+)
+
+func isLegacyFlowFileName(name string) bool {
+	rest, ok := strings.CutPrefix(name, flowFilePrefix)
+	if !ok {
+		return false
+	}
+	var stem string
+	switch {
+	case strings.HasSuffix(rest, legacyDeviceFileSuffix):
+		stem = strings.TrimSuffix(rest, legacyDeviceFileSuffix)
+	case strings.HasSuffix(rest, legacyCallbackFileSuffix):
+		stem = strings.TrimSuffix(rest, legacyCallbackFileSuffix)
+	default:
+		return false
+	}
+	if len(stem) != 32 {
+		return false
+	}
+	for _, r := range stem {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanupLegacyFlowFiles removes stale pre-fix .device.json / .callback.json
+// sidecars left behind in authDir by an older plugin version after a crash or
+// interrupted login. Runs at most once per auth directory per process.
+func cleanupLegacyFlowFiles(authDir string) {
+	dir := strings.TrimSpace(authDir)
+	if dir == "" {
+		return
+	}
+	legacyFlowCleanupMu.Lock()
+	if cleanedLegacyFlowDirs[dir] {
+		legacyFlowCleanupMu.Unlock()
+		return
+	}
+	cleanedLegacyFlowDirs[dir] = true
+	legacyFlowCleanupMu.Unlock()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry == nil || entry.IsDir() {
+			continue
+		}
+		if isLegacyFlowFileName(entry.Name()) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
 func flowFile(authDir, flow, suffix string) string {
-	return filepath.Join(authDir, ".trae-oauth-"+flow+suffix)
+	return filepath.Join(authDir, flowFilePrefix+flow+suffix)
 }
 
 func saveDevice(authDir string, flow []byte, d device) error {
@@ -596,12 +671,12 @@ func saveDevice(authDir string, flow []byte, d device) error {
 	if err != nil {
 		return errors.New("cannot encode device identity")
 	}
-	return writeAtomic(flowFile(authDir, hex.EncodeToString(flow), ".device.json"), raw)
+	return writeAtomic(flowFile(authDir, hex.EncodeToString(flow), deviceFileSuffix), raw)
 }
 
 func readDevice(authDir string, flow []byte) (device, error) {
 	var d device
-	raw, err := os.ReadFile(flowFile(authDir, hex.EncodeToString(flow), ".device.json"))
+	raw, err := os.ReadFile(flowFile(authDir, hex.EncodeToString(flow), deviceFileSuffix))
 	if err != nil {
 		return d, errors.New("sign-in device unavailable")
 	}
@@ -612,11 +687,13 @@ func readDevice(authDir string, flow []byte) (device, error) {
 }
 
 func removeDevice(authDir string, flow []byte) error {
-	return os.Remove(flowFile(authDir, hex.EncodeToString(flow), ".device.json"))
+	key := hex.EncodeToString(flow)
+	_ = os.Remove(flowFile(authDir, key, legacyDeviceFileSuffix))
+	return os.Remove(flowFile(authDir, key, deviceFileSuffix))
 }
 
 func readCallback(authDir string, flow []byte) (url.Values, bool, error) {
-	raw, err := os.ReadFile(flowFile(authDir, hex.EncodeToString(flow), ".callback.json"))
+	raw, err := os.ReadFile(flowFile(authDir, hex.EncodeToString(flow), callbackFileSuffix))
 	if os.IsNotExist(err) {
 		return nil, false, nil
 	}
@@ -635,7 +712,7 @@ func writeCallback(authDir string, flow []byte, q url.Values) error {
 	if err != nil {
 		return errors.New("cannot encode the sign-in callback")
 	}
-	return writeAtomic(flowFile(authDir, hex.EncodeToString(flow), ".callback.json"), raw)
+	return writeAtomic(flowFile(authDir, hex.EncodeToString(flow), callbackFileSuffix), raw)
 }
 
 func writeAtomic(path string, raw []byte) error {
@@ -735,8 +812,10 @@ func closeAllFlows() {
 		_ = cf.server.Close()
 		_ = cf.listener.Close()
 		if cf.authDir != "" && cf.key != "" {
-			_ = os.Remove(flowFile(cf.authDir, cf.key, ".callback.json"))
-			_ = os.Remove(flowFile(cf.authDir, cf.key, ".device.json"))
+			_ = os.Remove(flowFile(cf.authDir, cf.key, callbackFileSuffix))
+			_ = os.Remove(flowFile(cf.authDir, cf.key, deviceFileSuffix))
+			_ = os.Remove(flowFile(cf.authDir, cf.key, legacyCallbackFileSuffix))
+			_ = os.Remove(flowFile(cf.authDir, cf.key, legacyDeviceFileSuffix))
 		}
 	}
 }
@@ -764,8 +843,10 @@ func closeCallbackFlow(authDir string, flow []byte) {
 		_ = cf.server.Close()
 		_ = cf.listener.Close()
 	}
-	_ = os.Remove(flowFile(authDir, key, ".callback.json"))
-	_ = os.Remove(flowFile(authDir, key, ".device.json"))
+	_ = os.Remove(flowFile(authDir, key, callbackFileSuffix))
+	_ = os.Remove(flowFile(authDir, key, deviceFileSuffix))
+	_ = os.Remove(flowFile(authDir, key, legacyCallbackFileSuffix))
+	_ = os.Remove(flowFile(authDir, key, legacyDeviceFileSuffix))
 }
 
 func writePage(w http.ResponseWriter, ok bool, title, text string) {

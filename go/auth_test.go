@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -266,5 +267,96 @@ func TestRefreshExpiredSignInIsReauth(t *testing.T) {
 	var expired *expiredError
 	if !errors.As(err, &expired) {
 		t.Fatalf("err = %v, want an expired sign-in", err)
+	}
+}
+
+func TestLoginSidecarsNeverCreateJSONFilesInAuthDir(t *testing.T) {
+	if strings.HasSuffix(strings.ToLower(deviceFileSuffix), ".json") || strings.HasSuffix(strings.ToLower(callbackFileSuffix), ".json") {
+		t.Fatalf("sidecar suffixes %q / %q must not end in .json", deviceFileSuffix, callbackFileSuffix)
+	}
+	if err := configure(nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	start, err := startLogin(pluginapi.AuthLoginStartRequest{Provider: siteTrae, Host: pluginapi.HostConfigSummary{AuthDir: dir}}, &fakeSender{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateFlow(t, dir, start.State)
+	u, _ := url.Parse(start.URL)
+	callback := u.Query().Get("auth_callback_url")
+	jwt := `{"Token":"jwt-1","RefreshToken":"refresh-1","TokenExpireAt":4102444800,"ClientID":"ono9krqynydwx5"}`
+	info := `{"UserID":"u1","ScreenName":"Tester","Host":"https://coresg-normal.trae.ai"}`
+	resp, err := http.Get(callback + "?userJwt=" + url.QueryEscape(jwt) + "&userInfo=" + url.QueryEscape(info))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	// Both device and callback sidecars exist now; neither may end in .json.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDevice, foundCallback := false, false
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(strings.ToLower(name), ".json") {
+			t.Fatalf("login flow created a .json file in auth dir: %s", name)
+		}
+		if strings.HasSuffix(name, deviceFileSuffix) {
+			foundDevice = true
+		}
+		if strings.HasSuffix(name, callbackFileSuffix) {
+			foundCallback = true
+		}
+	}
+	if !foundDevice || !foundCallback {
+		t.Fatalf("expected both %s and %s sidecars (device=%v, callback=%v)", deviceFileSuffix, callbackFileSuffix, foundDevice, foundCallback)
+	}
+
+	poll, err := pollLogin(pluginapi.AuthLoginPollRequest{State: start.State, Host: pluginapi.HostConfigSummary{AuthDir: dir}}, &fakeSender{})
+	if err != nil || poll.Status != pluginapi.AuthLoginStatusSuccess {
+		t.Fatalf("poll = %#v, err = %v", poll, err)
+	}
+
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(name, deviceFileSuffix) || strings.HasSuffix(name, callbackFileSuffix) {
+			t.Fatalf("completed login left sidecar behind: %s", name)
+		}
+	}
+}
+
+func TestCleanupLegacyFlowFilesRemovesStaleJSONOnly(t *testing.T) {
+	dir := t.TempDir()
+	flowHex := "0123456789abcdef0123456789abcdef"
+	legacyDevice := filepath.Join(dir, flowFilePrefix+flowHex+legacyDeviceFileSuffix)
+	legacyCallback := filepath.Join(dir, flowFilePrefix+flowHex+legacyCallbackFileSuffix)
+	realCred := filepath.Join(dir, "trae-0123456789abcdef01234567.json")
+	stateKey := filepath.Join(dir, ".trae-oauth-state.key")
+	unrelated := filepath.Join(dir, ".trae-oauth-not-a-flow.device.json")
+
+	for _, p := range []string{legacyDevice, legacyCallback, realCred, stateKey, unrelated} {
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cleanupLegacyFlowFiles(dir)
+
+	for _, removed := range []string{legacyDevice, legacyCallback} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("stale legacy file %s was not removed (err=%v)", filepath.Base(removed), err)
+		}
+	}
+	for _, kept := range []string{realCred, stateKey, unrelated} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("non-legacy file %s should not have been removed: %v", filepath.Base(kept), err)
+		}
 	}
 }

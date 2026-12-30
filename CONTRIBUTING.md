@@ -154,8 +154,8 @@ Verification:
 
 - **Zero credential leaks**: Never commit Cloud-IDE-JWTs, refresh tokens, device
   private keys, device ids, or `.json` auth files.
-- `.trae-oauth-state.key`, `.trae-oauth-*.device.json` and
-  `.trae-oauth-*.callback.json` live in the auth directory and are gitignored. Test
+- `.trae-oauth-state.key`, `.trae-oauth-*.device.state` and
+  `.trae-oauth-*.callback.state` live in the auth directory and are gitignored. Test
   fixtures must use synthetic ids or an ephemeral `t.TempDir()`.
 - The install state key seals login state; do not log it, shorten it, or replace it
   with a value derived from public input.

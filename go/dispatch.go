@@ -156,6 +156,7 @@ func handleMethod(method string, raw []byte) (any, error) {
 			return nil, err
 		}
 		setAuthDir(r.Host.AuthDir)
+		cleanupLegacyFlowFiles(r.Host.AuthDir)
 		v, err := refreshCredential(r.AuthRefreshRequest, cpaSender{callbackID: r.CallbackID})
 		if err != nil {
 			var expired *expiredError
@@ -186,6 +187,7 @@ func handleMethod(method string, raw []byte) (any, error) {
 			return nil, err
 		}
 		setAuthDir(r.Host.AuthDir)
+		cleanupLegacyFlowFiles(r.Host.AuthDir)
 		v, err := modelsForAuth(r.AuthModelRequest, cpaSender{callbackID: r.CallbackID})
 		if err != nil {
 			return nil, pluginabi.NewError("model_error", err.Error(), 502)
@@ -199,6 +201,7 @@ func handleMethod(method string, raw []byte) (any, error) {
 			return nil, err
 		}
 		setAuthDir(r.Host.AuthDir)
+		cleanupLegacyFlowFiles(r.Host.AuthDir)
 		return quotaFetch(r.QuotaFetchRequest, cpaSender{callbackID: r.CallbackID})
 	case "quota.reset":
 		return quotaReset(), nil
